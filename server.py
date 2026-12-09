@@ -15,6 +15,8 @@ TIMEOUT = 25.0
 
 mcp = FastMCP(
     "alANFe",
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", "8000")),
     instructions=(
         "Consulte o manual oficial ANFe da Automatiza. Use pesquisar_manual para localizar "
         "informações e abrir_pagina_manual para ler uma página. Baseie as respostas no texto "
@@ -113,4 +115,4 @@ def abrir_pagina_manual(url: str) -> str:
         return f"Falha ao consultar a documentação: {type(exc).__name__}: {exc}"
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")) )
+    mcp.run(transport="streamable-http")
