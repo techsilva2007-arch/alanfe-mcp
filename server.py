@@ -34,10 +34,20 @@ def allowed(url: str) -> bool:
 
 def extract(html: str):
     soup = BeautifulSoup(html, "html.parser")
-    for el in soup(["script", "style", "noscript"]):
+    for el in soup(["script", "style", "noscript", "header", "nav", "footer"]):
+        el.decompose()
+    for el in soup.find_all(attrs={"class": re.compile(r"menu|nav|footer|breadcrumb|search", re.I)}):
+        el.decompose()
+    for el in soup.find_all(attrs={"id": re.compile(r"menu|nav|footer|breadcrumb|search", re.I)}):
         el.decompose()
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    root = soup.find("main") or soup.find(id=re.compile("content|main", re.I)) or soup.body or soup
+    root = (
+        soup.find("article")
+        or soup.find("main")
+        or soup.find(id=re.compile(r"content|main|topic|text", re.I))
+        or soup.body
+        or soup
+    )
     body = re.sub(r"\\n{3,}", "\\n\\n", root.get_text("\\n", strip=True))
     links = [a["href"] for a in soup.find_all("a", href=True)]
     return title, body[:18000], links
