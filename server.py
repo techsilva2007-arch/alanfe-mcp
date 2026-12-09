@@ -29,6 +29,8 @@ MAX_CRAWL_SECONDS = 75
 MAX_PAGE_CHARS = 100000
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _cache = {"at": 0.0, "pages": []}
+_ocr_cache = {}  # URL da imagem -> resultado OCR em cache
+_ocr_index_meta = {"at": 0.0, "pages": 0, "images": 0, "errors": 0}
 
 mcp = FastMCP(
     "alANFe",
@@ -37,8 +39,9 @@ mcp = FastMCP(
     instructions=(
         "Consulte exclusivamente o manual oficial ANFe da Automatiza. Use pesquisar_manual "
         "para assuntos, pesquisar_codigo_manual para identificadores exatos, "
-        "abrir_pagina_manual para leitura paginada e extrair_imagens_pagina para OCR de "
-        "capturas de tela. Cite sempre as URLs. Diferencie texto da documentação de OCR "
+        "abrir_pagina_manual para leitura paginada, indexar_ocr_manual para indexar imagens "
+        "e extrair_imagens_pagina para OCR pontual. Pesquisas consultam texto HTML e OCR "
+        "já armazenado. Cite sempre as URLs. Diferencie texto da documentação de OCR "
         "e informe quando não localizar algo. Nunca invente códigos ou procedimentos."
     ),
 )
@@ -155,8 +158,95 @@ async def crawl():
         _cache["at"] = time.time()
     return pages, False
 
+
+async def recognize_image(client, page_url, item):
+    """Baixa uma imagem autorizada, executa OCR e guarda o resultado em cache."""
+    asset_url = urljoin(page_url, item.get("url", ""))
+    if not allowed_asset(asset_url):
+        return None
+    cached = _ocr_cache.get(asset_url)
+    if cached:
+        return cached
+    response = await client.get(asset_url)
+    response.raise_for_status()
+    if len(response.content) > MAX_IMAGE_BYTES:
+        return None
+    image = Image.open(BytesIO(response.content))
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    if image.width > 2400:
+        ratio = 2400 / image.width
+        image = image.resize((2400, max(1, int(image.height * ratio))))
+    text = pytesseract.image_to_string(image, lang="por+eng", config="--psm 6").strip()
+    result = {
+        "page_url": page_url,
+        "image_url": asset_url,
+        "label": item.get("alt") or item.get("title") or "Imagem sem descrição",
+        "text": text,
+    }
+    _ocr_cache[asset_url] = result
+    return result
+
+async def build_ocr_index(limite_paginas=80, max_imagens=160):
+    """Indexa imagens do manual com limites explícitos para controlar tempo e recursos."""
+    if not OCR_AVAILABLE:
+        return [], "OCR indisponível nesta implantação."
+    pages, _ = await crawl()
+    selected = pages[:max(1, min(int(limite_paginas), 120))]
+    jobs = []
+    for page in selected:
+        for item in page.get("images", []):
+            if len(jobs) >= max(1, min(int(max_imagens), 240)):
+                break
+            jobs.append((page["url"], item))
+        if len(jobs) >= max(1, min(int(max_imagens), 240)):
+            break
+
+    semaphore = asyncio.Semaphore(4)
+    errors = 0
+    async def run_one(page_url, item):
+        nonlocal errors
+        async with semaphore:
+            try:
+                return await recognize_image(client, page_url, item)
+            except Exception:
+                errors += 1
+                return None
+
+    async with httpx.AsyncClient(
+        timeout=TIMEOUT, follow_redirects=True,
+        headers={"User-Agent": "alANFe-MCP/3.0 (+official manual OCR index)"}
+    ) as client:
+        results = await asyncio.gather(*(run_one(url, item) for url, item in jobs))
+    valid = [r for r in results if r is not None]
+    _ocr_index_meta.update({
+        "at": time.time(), "pages": len(selected),
+        "images": len(valid), "errors": errors
+    })
+    return valid, None
+
 def terms_for(query: str):
     return [x.lower() for x in re.findall(r"[\wÀ-ÿ]+", query or "") if len(x) > 1]
+
+
+@mcp.tool()
+async def indexar_ocr_manual(limite_paginas: int = 80, max_imagens: int = 160) -> str:
+    """Cria/atualiza o índice OCR das imagens do manual para permitir pesquisa por texto nelas."""
+    if not OCR_AVAILABLE:
+        return "OCR indisponível nesta implantação. Verifique Pillow, pytesseract e Tesseract."
+    try:
+        results, error = await build_ocr_index(limite_paginas, max_imagens)
+        if error:
+            return error
+        readable = sum(1 for item in results if item["text"])
+        return (
+            f"Índice OCR atualizado. Páginas consideradas: {_ocr_index_meta['pages']}; "
+            f"imagens processadas: {_ocr_index_meta['images']}; imagens com texto reconhecido: {readable}; "
+            f"falhas: {_ocr_index_meta['errors']}. "
+            "O índice é mantido em memória até reinício do serviço ou expiração do processo. "
+            "Limites aplicados: até 120 páginas e 240 imagens por execução."
+        )
+    except Exception as exc:
+        return f"Falha ao indexar OCR: {type(exc).__name__}: {exc}"
 
 @mcp.tool()
 async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
@@ -181,9 +271,21 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
             excerpt = page["body"][max(0, pos - 350):pos + 2200]
             ranked.append((score, page["title"], page["url"], excerpt))
     ranked.sort(key=lambda x: x[0], reverse=True)
+    # Acrescenta resultados provenientes do OCR já armazenado.
+    for item in _ocr_cache.values():
+        hay = (item["label"] + "\\n" + item["text"]).lower()
+        score = sum(hay.count(term) for term in terms)
+        if score:
+            positions = [hay.find(term) for term in terms if hay.find(term) >= 0]
+            pos = min(positions) if positions else 0
+            excerpt = item["text"][max(0, pos - 350):pos + 2200]
+            ranked.append((score, item["label"], item["page_url"], excerpt,
+                           item["image_url"], "OCR"))
+    ranked.sort(key=lambda x: x[0], reverse=True)
     if not ranked:
         return (
-            f"Nenhuma correspondência encontrada nas {len(pages)} páginas alcançadas. "
+            f"Nenhuma correspondência encontrada nas {len(pages)} páginas alcançadas "
+            "nem nas imagens já indexadas por OCR. "
             f"Limite técnico: {MAX_PAGES} páginas e {MAX_CRAWL_SECONDS}s por indexação. "
             "A ausência nos resultados não prova que o assunto inexista no manual."
         )
@@ -192,8 +294,15 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
         f"Páginas analisadas: {len(pages)} (limite técnico {MAX_PAGES})",
         f"Cache: {'sim' if cached else 'não'}"
     ]
-    for score, title, url, excerpt in ranked[:limite]:
-        out.append(f"\n## {title or url}\nRelevância: {score}\nFonte: {url}\n{excerpt}")
+    for item in ranked:
+        if len(item) == 4:
+            score, title, url, excerpt = item
+            ranked[ranked.index(item)] = (score, title, url, excerpt, None, "HTML")
+    for score, title, url, excerpt, image_url, origin in ranked[:limite]:
+        out.append(f"\n## {title or url}\nOrigem: {origin}\nRelevância: {score}\nFonte: {url}")
+        if image_url:
+            out.append(f"Imagem: {image_url}")
+        out.append(excerpt)
     return "\n".join(out)
 
 @mcp.tool()
@@ -218,9 +327,20 @@ async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
                 contexts.append(text[max(0, match.start()-450):min(len(text), match.end()+900)])
             matches.append((len(found), page["title"], page["url"], contexts))
     matches.sort(key=lambda item: item[0], reverse=True)
+    # Busca o mesmo identificador no texto reconhecido por OCR.
+    for item in _ocr_cache.values():
+        found = list(pattern.finditer(item["text"]))
+        if found:
+            contexts = [
+                item["text"][max(0, m.start()-450):min(len(item["text"]), m.end()+900)]
+                for m in found[:5]
+            ]
+            matches.append((len(found), item["label"], item["page_url"], contexts,
+                            item["image_url"], "OCR"))
     if not matches:
         return (
-            f'O identificador "{codigo}" não apareceu nas {len(pages)} páginas indexadas. '
+            f'O identificador "{codigo}" não apareceu nas {len(pages)} páginas indexadas '
+            "nem nas imagens já indexadas por OCR. "
             "Isso não comprova que esteja ausente de todo o manual: páginas fora do limite, "
             "conteúdo em imagens ou trechos não extraíveis podem não ter sido pesquisados."
         )
@@ -228,8 +348,14 @@ async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
         f'Busca exata: {codigo}',
         f"Páginas analisadas: {len(pages)}; cache: {'sim' if cached else 'não'}"
     ]
-    for count, title, url, contexts in matches[:max(1, min(int(limite), 30))]:
-        out.append(f"\n## {title or url}\nOcorrências: {count}\nFonte: {url}")
+    for item in matches:
+        if len(item) == 4:
+            count, title, url, contexts = item
+            matches[matches.index(item)] = (count, title, url, contexts, None, "HTML")
+    for count, title, url, contexts, image_url, origin in matches[:max(1, min(int(limite), 30))]:
+        out.append(f"\n## {title or url}\nOrigem: {origin}\nOcorrências: {count}\nFonte: {url}")
+        if image_url:
+            out.append(f"Imagem: {image_url}")
         out.extend(contexts)
     return "\n".join(out)
 
@@ -282,16 +408,11 @@ async def extrair_imagens_pagina(url: str, max_imagens: int = 8) -> str:
                     if len(response.content) > MAX_IMAGE_BYTES:
                         out.append(f"Imagem ignorada por exceder 5 MB: {asset_url}")
                         continue
-                    image = Image.open(BytesIO(response.content))
-                    image = ImageOps.exif_transpose(image).convert("RGB")
-                    if image.width > 2400:
-                        ratio = 2400 / image.width
-                        image = image.resize((2400, max(1, int(image.height * ratio))))
-                    text = pytesseract.image_to_string(image, lang="por+eng", config="--psm 6").strip()
+                    result = await recognize_image(client, final, item)
                     processed += 1
-                    label = item["alt"] or item["title"] or f"Imagem {processed}"
-                    out.append(f"\n## {label}\nArquivo: {asset_url}\n")
-                    out.append(text if text else "[Nenhum texto reconhecível por OCR.]")
+                    label = result["label"] if result else (item["alt"] or item["title"] or f"Imagem {processed}")
+                    out.append(f"\n## {label}\nArquivo: {asset_url}\nOrigem: OCR\n")
+                    out.append((result["text"] if result else "") or "[Nenhum texto reconhecível por OCR.]")
                 except Exception as exc:
                     out.append(f"Falha ao processar imagem {asset_url}: {type(exc).__name__}")
             if processed == 0:
