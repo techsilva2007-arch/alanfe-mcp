@@ -13,7 +13,7 @@ Servidor MCP para consultar a documentação técnica oficial do ANFe da Automat
 
 ## OCR automático
 
-Quando uma pesquisa não encontra correspondência no conteúdo já indexado, o servidor seleciona páginas com indícios de configuração e executa OCR automaticamente em até 32 imagens por pesquisa (limite interno configurável no código). Os resultados são armazenados em SQLite e reutilizados nas próximas pesquisas.
+Quando uma pesquisa ainda não encontra correspondência no índice OCR, mesmo que existam resultados HTML, o servidor seleciona páginas com indícios de configuração e executa OCR automaticamente em até 32 imagens por pesquisa (limite interno configurável no código). Os resultados são armazenados em SQLite e reutilizados nas próximas pesquisas.
 
 O OCR pode cometer erros. Respostas devem identificar claramente a origem como HTML ou OCR, citar a página e, quando aplicável, o arquivo de imagem. Não se deve tratar texto OCR como confirmação infalível nem inventar significados para parâmetros que o manual não explica.
 
