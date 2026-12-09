@@ -1,0 +1,5 @@
+services:
+  - type: web
+    name: alanfe-mcp
+    runtime: docker
+    plan: free
