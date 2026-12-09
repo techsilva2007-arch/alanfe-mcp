@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 from mcp.server.fastmcp import FastMCP
 
 # URL inicial a validar contra a estrutura atual do manual.
-BASE_URL = "https://www.automatizanfe.com.br/Manu"
+BASE_URL = "https://www.automatizanfe.com.br/ManualANFe/"
 ALLOWED_HOSTS = {"www.automatizanfe.com.br", "automatizanfe.com.br"}
 MAX_PAGES = 250
 TIMEOUT = 25.0
