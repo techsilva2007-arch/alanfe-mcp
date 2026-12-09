@@ -294,10 +294,7 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
         f"Páginas analisadas: {len(pages)} (limite técnico {MAX_PAGES})",
         f"Cache: {'sim' if cached else 'não'}"
     ]
-    for item in ranked:
-        if len(item) == 4:
-            score, title, url, excerpt = item
-            ranked[ranked.index(item)] = (score, title, url, excerpt, None, "HTML")
+    ranked = [item + (None, "HTML") if len(item) == 4 else item for item in ranked]
     for score, title, url, excerpt, image_url, origin in ranked[:limite]:
         out.append(f"\n## {title or url}\nOrigem: {origin}\nRelevância: {score}\nFonte: {url}")
         if image_url:
@@ -348,10 +345,7 @@ async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
         f'Busca exata: {codigo}',
         f"Páginas analisadas: {len(pages)}; cache: {'sim' if cached else 'não'}"
     ]
-    for item in matches:
-        if len(item) == 4:
-            count, title, url, contexts = item
-            matches[matches.index(item)] = (count, title, url, contexts, None, "HTML")
+    matches = [item + (None, "HTML") if len(item) == 4 else item for item in matches]
     for count, title, url, contexts, image_url, origin in matches[:max(1, min(int(limite), 30))]:
         out.append(f"\n## {title or url}\nOrigem: {origin}\nOcorrências: {count}\nFonte: {url}")
         if image_url:
@@ -403,12 +397,10 @@ async def extrair_imagens_pagina(url: str, max_imagens: int = 8) -> str:
                 if not allowed_asset(asset_url):
                     continue
                 try:
-                    response = await client.get(asset_url)
-                    response.raise_for_status()
-                    if len(response.content) > MAX_IMAGE_BYTES:
-                        out.append(f"Imagem ignorada por exceder 5 MB: {asset_url}")
-                        continue
                     result = await recognize_image(client, final, item)
+                    if result is None:
+                        out.append(f"Imagem ignorada, fora do escopo autorizado ou acima de 5 MB: {asset_url}")
+                        continue
                     processed += 1
                     label = result["label"] if result else (item["alt"] or item["title"] or f"Imagem {processed}")
                     out.append(f"\n## {label}\nArquivo: {asset_url}\nOrigem: OCR\n")
