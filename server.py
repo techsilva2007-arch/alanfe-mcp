@@ -34,23 +34,28 @@ def allowed(url: str) -> bool:
 
 def extract(html: str):
     soup = BeautifulSoup(html, "html.parser")
+
+    # Preserve the full document body: Dr.Explain pages can place the article
+    # outside generic elements whose IDs contain words such as "content".
     for el in soup(["script", "style", "noscript", "header", "nav", "footer"]):
         el.decompose()
-    for el in soup.find_all(attrs={"class": re.compile(r"menu|nav|footer|breadcrumb|search", re.I)}):
+
+    for el in soup.find_all(attrs={"class": re.compile(r"menu|navigation|breadcrumb|searchbox", re.I)}):
         el.decompose()
-    for el in soup.find_all(attrs={"id": re.compile(r"menu|nav|footer|breadcrumb|search", re.I)}):
+    for el in soup.find_all(attrs={"id": re.compile(r"menu|navigation|breadcrumb|searchbox", re.I)}):
         el.decompose()
+
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    root = (
-        soup.find("article")
-        or soup.find("main")
-        or soup.find(id=re.compile(r"content|main|topic|text", re.I))
-        or soup.body
-        or soup
-    )
-    body = re.sub(r"\n{3,}", "\n\n", root.get_text("\n", strip=True))
+    root = soup.body or soup
+    body = root.get_text("\\n", strip=True)
+
+    # Remove repeated navigation-only labels while keeping article text.
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    ignored = {"ANFe - Manual", "Página anterior", "Próxima página", "Menu", "Índex", "Procurar"}
+    lines = [line for line in lines if line not in ignored and not line.startswith("(c) DUO TI")]
+    body = re.sub(r"\\n{3,}", "\\n\\n", "\\n".join(lines))
     links = [a["href"] for a in soup.find_all("a", href=True)]
-    return title, body[:18000], links
+    return title, body[:24000], links
 
 async def fetch_page(client, url):
     response = await client.get(url, follow_redirects=True)
