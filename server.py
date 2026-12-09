@@ -2,6 +2,7 @@ import re
 import os
 import asyncio
 import time
+from io import BytesIO
 from urllib.parse import urljoin, urlparse, urldefrag
 from collections import deque
 import xml.etree.ElementTree as ET
@@ -10,14 +11,23 @@ import httpx
 from bs4 import BeautifulSoup
 from mcp.server.fastmcp import FastMCP
 
+try:
+    from PIL import Image, ImageOps
+    import pytesseract
+    OCR_AVAILABLE = True
+except Exception:
+    OCR_AVAILABLE = False
+
 BASE_URL = "https://www.automatizanfe.com.br/ManualANFe/"
 MANUAL_PATH = "/ManualANFe/"
 ALLOWED_HOSTS = {"www.automatizanfe.com.br", "automatizanfe.com.br"}
 MAX_PAGES = 300
 BATCH_SIZE = 12
-TIMEOUT = httpx.Timeout(7.0, connect=4.0)
+TIMEOUT = httpx.Timeout(8.0, connect=5.0)
 CACHE_TTL = 900
 MAX_CRAWL_SECONDS = 75
+MAX_PAGE_CHARS = 100000
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _cache = {"at": 0.0, "pages": []}
 
 mcp = FastMCP(
@@ -26,9 +36,10 @@ mcp = FastMCP(
     port=int(os.environ.get("PORT", "8000")),
     instructions=(
         "Consulte exclusivamente o manual oficial ANFe da Automatiza. Use pesquisar_manual "
-        "para localizar informações e abrir_pagina_manual para ler uma página. Baseie as "
-        "respostas no texto retornado, cite as URLs e declare quando a documentação não trouxer "
-        "a resposta. Nunca invente códigos de telas, tabelas, parâmetros, portas ou procedimentos."
+        "para assuntos, pesquisar_codigo_manual para identificadores exatos, "
+        "abrir_pagina_manual para leitura paginada e extrair_imagens_pagina para OCR de "
+        "capturas de tela. Cite sempre as URLs. Diferencie texto da documentação de OCR "
+        "e informe quando não localizar algo. Nunca invente códigos ou procedimentos."
     ),
 )
 
@@ -41,17 +52,23 @@ def allowed(url: str) -> bool:
         and not p.path.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".gif", ".css", ".js", ".zip"))
     )
 
+def allowed_asset(url: str) -> bool:
+    p = urlparse(url)
+    return p.scheme == "https" and p.hostname in ALLOWED_HOSTS and p.path.startswith(MANUAL_PATH)
+
 def extract(html: str):
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-
-    # Capture links BEFORE removing navigation. The Dr.Explain menu/index can
-    # contain links to sections that are not present in the visible article body.
-    links = []
-    for a in soup.find_all("a", href=True):
-        href = a.get("href", "").strip()
-        if href:
-            links.append(href)
+    links = [a.get("href", "").strip() for a in soup.find_all("a", href=True) if a.get("href", "").strip()]
+    images = []
+    for img in soup.find_all("img"):
+        src = img.get("src") or img.get("data-src") or ""
+        if src:
+            images.append({
+                "url": src,
+                "alt": (img.get("alt") or "").strip(),
+                "title": (img.get("title") or "").strip()
+            })
 
     for el in soup(["script", "style", "noscript", "header", "nav", "footer"]):
         el.decompose()
@@ -66,7 +83,7 @@ def extract(html: str):
     ignored = {"ANFe - Manual", "Página anterior", "Próxima página", "Menu", "Índex", "Procurar"}
     lines = [line for line in lines if line not in ignored and not line.startswith("(c) DUO TI")]
     body = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
-    return title, body[:30000], links
+    return title, body[:MAX_PAGE_CHARS], links, images
 
 async def fetch_page(client, url):
     response = await client.get(url, follow_redirects=True)
@@ -74,15 +91,12 @@ async def fetch_page(client, url):
     final = str(response.url)
     if not allowed(final):
         raise ValueError("Redirecionamento para URL fora do manual autorizado.")
-    title, body, links = extract(response.text)
-    return final, title, body, links
+    title, body, links, images = extract(response.text)
+    return final, title, body, links, images
 
 async def sitemap_urls(client):
     found = []
-    candidates = [
-        urljoin(BASE_URL, "sitemap.xml"),
-        "https://www.automatizanfe.com.br/sitemap.xml",
-    ]
+    candidates = [urljoin(BASE_URL, "sitemap.xml"), "https://www.automatizanfe.com.br/sitemap.xml"]
     for sitemap in candidates:
         try:
             response = await client.get(sitemap, follow_redirects=True)
@@ -108,57 +122,49 @@ async def crawl():
     queue = deque([BASE_URL])
     limits = httpx.Limits(max_connections=BATCH_SIZE, max_keepalive_connections=6)
     started = time.monotonic()
-
     async with httpx.AsyncClient(
-        timeout=TIMEOUT,
-        limits=limits,
-        headers={"User-Agent": "alANFe-MCP/1.2 (+manual documentation search)"}
+        timeout=TIMEOUT, limits=limits,
+        headers={"User-Agent": "alANFe-MCP/2.0 (+official manual search)"}
     ) as client:
-        # Prefer a sitemap when the publisher exposes one; otherwise discover
-        # sections from all links in the manual's own HTML navigation.
         for target in await sitemap_urls(client):
             if target not in seen:
                 queue.append(target)
-
         while queue and len(seen) < MAX_PAGES and time.monotonic() - started < MAX_CRAWL_SECONDS:
             batch = []
             while queue and len(batch) < BATCH_SIZE and len(seen) < MAX_PAGES:
-                raw = queue.popleft()
-                target = urldefrag(urljoin(BASE_URL, raw))[0]
+                target = urldefrag(urljoin(BASE_URL, queue.popleft()))[0]
                 if target not in seen and allowed(target):
                     seen.add(target)
                     batch.append(target)
             if not batch:
                 continue
-
             results = await asyncio.gather(
-                *(fetch_page(client, url) for url in batch),
-                return_exceptions=True
+                *(fetch_page(client, url) for url in batch), return_exceptions=True
             )
             for result in results:
                 if isinstance(result, Exception):
                     continue
-                final, title, body, links = result
-                pages.append((final, title, body))
+                final, title, body, links, images = result
+                pages.append({"url": final, "title": title, "body": body, "images": images})
                 for href in links:
                     target = urldefrag(urljoin(final, href))[0]
                     if allowed(target) and target not in seen:
                         queue.append(target)
-
     if pages:
         _cache["pages"] = pages
         _cache["at"] = time.time()
     return pages, False
 
+def terms_for(query: str):
+    return [x.lower() for x in re.findall(r"[\wÀ-ÿ]+", query or "") if len(x) > 1]
+
 @mcp.tool()
 async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
-    """Pesquisa termos no manual técnico oficial ANFe e retorna trechos com links."""
+    """Pesquisa assuntos no texto indexado do manual e retorna trechos com links."""
     consulta = (consulta or "").strip()
-    if not consulta:
-        return "Informe o assunto, código de tela, tabela ou parâmetro que deseja pesquisar."
-    terms = [x.lower() for x in re.findall(r"[\wÀ-ÿ]+", consulta) if len(x) > 1]
+    terms = terms_for(consulta)
     if not terms:
-        return "Consulta sem termos pesquisáveis."
+        return "Informe o assunto, código de tela, tabela ou parâmetro que deseja pesquisar."
     limite = max(1, min(int(limite), 12))
     try:
         pages, cached = await crawl()
@@ -166,47 +172,134 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
         return f"Falha ao consultar o índice do manual: {type(exc).__name__}: {exc}"
 
     ranked = []
-    for url, title, body in pages:
-        hay = (title + "\n" + body).lower()
+    for page in pages:
+        hay = (page["title"] + "\n" + page["body"]).lower()
         score = sum(hay.count(term) for term in terms)
         if score:
             positions = [hay.find(term) for term in terms if hay.find(term) >= 0]
             pos = min(positions) if positions else 0
-            excerpt = body[max(0, pos - 300):pos + 1800]
-            ranked.append((score, title, url, excerpt))
+            excerpt = page["body"][max(0, pos - 350):pos + 2200]
+            ranked.append((score, page["title"], page["url"], excerpt))
     ranked.sort(key=lambda x: x[0], reverse=True)
-
     if not ranked:
         return (
             f"Nenhuma correspondência encontrada nas {len(pages)} páginas alcançadas. "
-            f"Limite técnico: {MAX_PAGES} páginas; tempo máximo de indexação: "
-            f"{MAX_CRAWL_SECONDS}s. Cache: {'sim' if cached else 'não'}. "
-            "A pesquisa pode ser parcial se o manual tiver mais páginas; tente termos "
-            "mais específicos ou use abrir_pagina_manual com o link oficial da seção."
+            f"Limite técnico: {MAX_PAGES} páginas e {MAX_CRAWL_SECONDS}s por indexação. "
+            "A ausência nos resultados não prova que o assunto inexista no manual."
         )
-
     out = [
         f"Consulta: {consulta}",
         f"Páginas analisadas: {len(pages)} (limite técnico {MAX_PAGES})",
-        f"Resultado reutilizado do cache: {'sim' if cached else 'não'}",
+        f"Cache: {'sim' if cached else 'não'}"
     ]
     for score, title, url, excerpt in ranked[:limite]:
         out.append(f"\n## {title or url}\nRelevância: {score}\nFonte: {url}\n{excerpt}")
     return "\n".join(out)
 
 @mcp.tool()
-async def abrir_pagina_manual(url: str) -> str:
-    """Lê uma página HTTPS pertencente ao manual oficial da Automatiza."""
+async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
+    """Busca um identificador exato (código de tela, tabela, parâmetro ou serviço) no manual."""
+    codigo = (codigo or "").strip()
+    if not codigo or len(codigo) > 100:
+        return "Informe um identificador válido, com até 100 caracteres."
+    try:
+        pages, cached = await crawl()
+    except Exception as exc:
+        return f"Falha ao consultar o índice do manual: {type(exc).__name__}: {exc}"
+
+    pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(codigo) + r"(?![A-Za-z0-9_])", re.I)
+    matches = []
+    for page in pages:
+        text = page["title"] + "\n" + page["body"]
+        found = list(pattern.finditer(text))
+        if found:
+            contexts = []
+            for match in found[:5]:
+                contexts.append(text[max(0, match.start()-450):min(len(text), match.end()+900)])
+            matches.append((len(found), page["title"], page["url"], contexts))
+    matches.sort(key=lambda item: item[0], reverse=True)
+    if not matches:
+        return (
+            f'O identificador "{codigo}" não apareceu nas {len(pages)} páginas indexadas. '
+            "Isso não comprova que esteja ausente de todo o manual: páginas fora do limite, "
+            "conteúdo em imagens ou trechos não extraíveis podem não ter sido pesquisados."
+        )
+    out = [
+        f'Busca exata: {codigo}',
+        f"Páginas analisadas: {len(pages)}; cache: {'sim' if cached else 'não'}"
+    ]
+    for count, title, url, contexts in matches[:max(1, min(int(limite), 30))]:
+        out.append(f"\n## {title or url}\nOcorrências: {count}\nFonte: {url}")
+        out.extend(contexts)
+    return "\n".join(out)
+
+@mcp.tool()
+async def abrir_pagina_manual(url: str, inicio: int = 0, max_chars: int = 16000) -> str:
+    """Lê o texto integral de uma página em blocos; use inicio para continuar."""
     if not allowed(url):
         return "URL inválida: informe uma página HTTPS dentro de automatizanfe.com.br/ManualANFe/."
+    inicio = max(0, int(inicio))
+    max_chars = max(1000, min(int(max_chars), 18000))
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": "alANFe-MCP/1.2"}) as client:
-            final, title, body, _ = await fetch_page(client, url)
-        if not body.strip():
-            return f"A página foi acessada, mas não foi encontrado texto HTML extraível. Fonte: {final}"
-        return f"# {title or 'Manual ANFe'}\nFonte: {final}\n\n{body}"
+        async with httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": "alANFe-MCP/2.0"}) as client:
+            final, title, body, _, images = await fetch_page(client, url)
+        total = len(body)
+        trecho = body[inicio:inicio + max_chars]
+        prox = inicio + len(trecho)
+        image_note = f"\n\nImagens encontradas na página: {len(images)}. Use extrair_imagens_pagina para tentar ler o texto nelas."
+        status = f"Caracteres {inicio+1 if total else 0}-{prox} de {total}."
+        if prox < total:
+            status += f" Para continuar, chame novamente com inicio={prox}."
+        else:
+            status += " Fim da página."
+        return f"# {title or 'Manual ANFe'}\nFonte: {final}\n{status}\n\n{trecho}{image_note}"
     except Exception as exc:
         return f"Falha ao consultar a documentação: {type(exc).__name__}: {exc}"
+
+@mcp.tool()
+async def extrair_imagens_pagina(url: str, max_imagens: int = 8) -> str:
+    """Baixa imagens da página oficial e tenta extrair texto por OCR (português e inglês)."""
+    if not allowed(url):
+        return "URL inválida: informe uma página HTTPS dentro de automatizanfe.com.br/ManualANFe/."
+    if not OCR_AVAILABLE:
+        return "OCR indisponível nesta implantação. O serviço precisa das bibliotecas Pillow/pytesseract e do mecanismo Tesseract OCR."
+    max_imagens = max(1, min(int(max_imagens), 12))
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True,
+            headers={"User-Agent": "alANFe-MCP/2.0"}) as client:
+            final, title, _, _, images = await fetch_page(client, url)
+            out = [f"# OCR das imagens — {title or final}", f"Fonte: {final}"]
+            processed = 0
+            for item in images:
+                if processed >= max_imagens:
+                    break
+                asset_url = urljoin(final, item["url"])
+                if not allowed_asset(asset_url):
+                    continue
+                try:
+                    response = await client.get(asset_url)
+                    response.raise_for_status()
+                    if len(response.content) > MAX_IMAGE_BYTES:
+                        out.append(f"Imagem ignorada por exceder 5 MB: {asset_url}")
+                        continue
+                    image = Image.open(BytesIO(response.content))
+                    image = ImageOps.exif_transpose(image).convert("RGB")
+                    if image.width > 2400:
+                        ratio = 2400 / image.width
+                        image = image.resize((2400, max(1, int(image.height * ratio))))
+                    text = pytesseract.image_to_string(image, lang="por+eng", config="--psm 6").strip()
+                    processed += 1
+                    label = item["alt"] or item["title"] or f"Imagem {processed}"
+                    out.append(f"\n## {label}\nArquivo: {asset_url}\n")
+                    out.append(text if text else "[Nenhum texto reconhecível por OCR.]")
+                except Exception as exc:
+                    out.append(f"Falha ao processar imagem {asset_url}: {type(exc).__name__}")
+            if processed == 0:
+                out.append("Nenhuma imagem elegível foi processada.")
+            out.append("\nObservação: OCR pode cometer erros. Confira códigos, senhas, URLs e parâmetros na imagem original.")
+            return "\n".join(out)
+    except Exception as exc:
+        return f"Falha ao processar imagens da página: {type(exc).__name__}: {exc}"
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
