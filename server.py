@@ -48,7 +48,7 @@ def extract(html: str):
         or soup.body
         or soup
     )
-    body = re.sub(r"\\n{3,}", "\\n\\n", root.get_text("\\n", strip=True))
+    body = re.sub(r"\n{3,}", "\n\n", root.get_text("\n", strip=True))
     links = [a["href"] for a in soup.find_all("a", href=True)]
     return title, body[:18000], links
 
@@ -108,7 +108,7 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
     consulta = (consulta or "").strip()
     if not consulta:
         return "Informe o assunto, código de tela, tabela ou parâmetro que deseja pesquisar."
-    terms = [x.lower() for x in re.findall(r"[\\wÀ-ÿ]+", consulta) if len(x) > 1]
+    terms = [x.lower() for x in re.findall(r"[\wÀ-ÿ]+", consulta) if len(x) > 1]
     if not terms:
         return "Consulta sem termos pesquisáveis."
     limite = max(1, min(int(limite), 12))
@@ -118,7 +118,7 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
         return f"Falha ao consultar o índice do manual: {type(exc).__name__}: {exc}"
     ranked = []
     for url, title, body in pages:
-        hay = (title + "\\n" + body).lower()
+        hay = (title + "\n" + body).lower()
         score = sum(hay.count(term) for term in terms)
         if score:
             positions = [hay.find(term) for term in terms if hay.find(term) >= 0]
