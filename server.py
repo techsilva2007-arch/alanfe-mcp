@@ -2,6 +2,7 @@ import re
 import os
 import asyncio
 import time
+import sqlite3
 from io import BytesIO
 from urllib.parse import urljoin, urlparse, urldefrag
 from collections import deque
@@ -29,7 +30,7 @@ MAX_CRAWL_SECONDS = 75
 MAX_PAGE_CHARS = 100000
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _cache = {"at": 0.0, "pages": []}
-_ocr_cache = {}  # URL da imagem -> resultado OCR em cache
+OCR_DB_PATH = os.environ.get("OCR_DB_PATH", "/tmp/alanfe_ocr.sqlite3")
 _ocr_index_meta = {"at": 0.0, "pages": 0, "images": 0, "errors": 0}
 
 mcp = FastMCP(
@@ -41,7 +42,7 @@ mcp = FastMCP(
         "para assuntos, pesquisar_codigo_manual para identificadores exatos, "
         "abrir_pagina_manual para leitura paginada, indexar_ocr_manual para indexar imagens "
         "e extrair_imagens_pagina para OCR pontual. Pesquisas consultam texto HTML e OCR "
-        "já armazenado. Cite sempre as URLs. Diferencie texto da documentação de OCR "
+        "armazenado em SQLite local. O OCR automático é acionado em buscas sem resultado. Cite sempre as URLs. Diferencie texto da documentação de OCR "
         "e informe quando não localizar algo. Nunca invente códigos ou procedimentos."
     ),
 )
@@ -159,12 +160,81 @@ async def crawl():
     return pages, False
 
 
+def init_ocr_db():
+    folder = os.path.dirname(OCR_DB_PATH)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with sqlite3.connect(OCR_DB_PATH, timeout=10) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS ocr_images (
+            image_url TEXT PRIMARY KEY, page_url TEXT NOT NULL, label TEXT NOT NULL,
+            text TEXT NOT NULL, updated_at REAL NOT NULL)""")
+        db.commit()
+
+def get_cached_ocr(image_url):
+    init_ocr_db()
+    with sqlite3.connect(OCR_DB_PATH, timeout=10) as db:
+        row = db.execute("SELECT page_url,image_url,label,text FROM ocr_images WHERE image_url=?",
+                         (image_url,)).fetchone()
+    return ({"page_url":row[0],"image_url":row[1],"label":row[2],"text":row[3]}
+            if row else None)
+
+def load_ocr_cache():
+    init_ocr_db()
+    with sqlite3.connect(OCR_DB_PATH, timeout=10) as db:
+        rows = db.execute("SELECT page_url,image_url,label,text FROM ocr_images").fetchall()
+    return [{"page_url":r[0],"image_url":r[1],"label":r[2],"text":r[3]} for r in rows]
+
+def save_ocr_result(item):
+    init_ocr_db()
+    with sqlite3.connect(OCR_DB_PATH, timeout=10) as db:
+        db.execute("""INSERT INTO ocr_images VALUES (?,?,?,?,?)
+            ON CONFLICT(image_url) DO UPDATE SET page_url=excluded.page_url,
+            label=excluded.label,text=excluded.text,updated_at=excluded.updated_at""",
+            (item["image_url"],item["page_url"],item["label"],item["text"],time.time()))
+        db.commit()
+
+async def auto_ocr_relevant_pages(pages, max_images=32):
+    if not OCR_AVAILABLE:
+        return 0, "OCR indisponível"
+    terms=("anfe.ini","banco de dados","configura","instala","serviço",
+           "certificado","parâmetro","conexão","webservice","servidor")
+    candidates=[]
+    for page in pages:
+        if page.get("images"):
+            hay=(page.get("title","")+" "+page.get("body","")).lower()
+            candidates.append((sum(hay.count(t) for t in terms),page))
+    candidates.sort(key=lambda x:x[0],reverse=True)
+    selected=[p for score,p in candidates if score>0][:12]
+    used={p["url"] for p in selected}
+    for _,p in candidates:
+        if len(selected)>=16: break
+        if p["url"] not in used:
+            selected.append(p); used.add(p["url"])
+    jobs=[]
+    for page in selected:
+        for item in page.get("images",[]):
+            asset=urljoin(page["url"],item.get("url",""))
+            if allowed_asset(asset) and not get_cached_ocr(asset):
+                jobs.append((page["url"],item))
+                if len(jobs)>=max(1,min(int(max_images),48)): break
+        if len(jobs)>=max(1,min(int(max_images),48)): break
+    if not jobs: return 0,"imagens candidatas já indexadas"
+    sem=asyncio.Semaphore(4)
+    async with httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=True,
+        headers={"User-Agent":"alANFe-MCP/4.0"}) as client:
+        async def one(url,item):
+            async with sem:
+                try: return await recognize_image(client,url,item)
+                except Exception: return None
+        results=await asyncio.gather(*(one(u,i) for u,i in jobs))
+    return sum(x is not None for x in results),f"{len(jobs)} imagens candidatas processadas"
+
 async def recognize_image(client, page_url, item):
     """Baixa uma imagem autorizada, executa OCR e guarda o resultado em cache."""
     asset_url = urljoin(page_url, item.get("url", ""))
     if not allowed_asset(asset_url):
         return None
-    cached = _ocr_cache.get(asset_url)
+    cached = get_cached_ocr(asset_url)
     if cached:
         return cached
     response = await client.get(asset_url)
@@ -183,7 +253,7 @@ async def recognize_image(client, page_url, item):
         "label": item.get("alt") or item.get("title") or "Imagem sem descrição",
         "text": text,
     }
-    _ocr_cache[asset_url] = result
+    save_ocr_result(result)
     return result
 
 async def build_ocr_index(limite_paginas=80, max_imagens=160):
@@ -249,6 +319,19 @@ async def indexar_ocr_manual(limite_paginas: int = 80, max_imagens: int = 160) -
         return f"Falha ao indexar OCR: {type(exc).__name__}: {exc}"
 
 @mcp.tool()
+async def status_indice_ocr() -> str:
+    """Mostra quantas imagens estão armazenadas no índice OCR local."""
+    try:
+        init_ocr_db()
+        with sqlite3.connect(OCR_DB_PATH,timeout=10) as db:
+            total=db.execute("SELECT COUNT(*) FROM ocr_images").fetchone()[0]
+            readable=db.execute("SELECT COUNT(*) FROM ocr_images WHERE TRIM(text)<>''").fetchone()[0]
+        return (f"Índice OCR: {total} imagens; {readable} com texto. Banco: {OCR_DB_PATH}. "
+                "Persistência após implantação exige volume persistente montado nesse caminho.")
+    except Exception as exc:
+        return f"Falha ao consultar índice OCR: {type(exc).__name__}: {exc}"
+
+@mcp.tool()
 async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
     """Pesquisa assuntos no texto indexado do manual e retorna trechos com links."""
     consulta = (consulta or "").strip()
@@ -272,7 +355,7 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
             ranked.append((score, page["title"], page["url"], excerpt))
     ranked.sort(key=lambda x: x[0], reverse=True)
     # Acrescenta resultados provenientes do OCR já armazenado.
-    for item in _ocr_cache.values():
+    for item in load_ocr_cache():
         hay = (item["label"] + "\\n" + item["text"]).lower()
         score = sum(hay.count(term) for term in terms)
         if score:
@@ -282,17 +365,29 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
             ranked.append((score, item["label"], item["page_url"], excerpt,
                            item["image_url"], "OCR"))
     ranked.sort(key=lambda x: x[0], reverse=True)
+    auto_count=0
+    auto_note="não necessário"
     if not ranked:
-        return (
-            f"Nenhuma correspondência encontrada nas {len(pages)} páginas alcançadas "
-            "nem nas imagens já indexadas por OCR. "
-            f"Limite técnico: {MAX_PAGES} páginas e {MAX_CRAWL_SECONDS}s por indexação. "
-            "A ausência nos resultados não prova que o assunto inexista no manual."
-        )
+        try:
+            auto_count,auto_note=await auto_ocr_relevant_pages(pages)
+            for item in load_ocr_cache():
+                hay=(item["label"]+" "+item["text"]).lower()
+                score=sum(hay.count(term) for term in terms)
+                if score:
+                    positions=[hay.find(term) for term in terms if hay.find(term)>=0]
+                    pos=min(positions) if positions else 0
+                    excerpt=item["text"][max(0,pos-350):pos+2200]
+                    ranked.append((score,item["label"],item["page_url"],excerpt,item["image_url"],"OCR"))
+            ranked.sort(key=lambda x:x[0],reverse=True)
+        except Exception as exc: auto_note=f"falha: {type(exc).__name__}"
+    if not ranked:
+        return (f"Nenhuma correspondência encontrada nas {len(pages)} páginas e imagens verificadas. "
+                f"OCR automático: {auto_note}. A ausência não prova inexistência no manual.")
     out = [
         f"Consulta: {consulta}",
         f"Páginas analisadas: {len(pages)} (limite técnico {MAX_PAGES})",
-        f"Cache: {'sim' if cached else 'não'}"
+        f"Cache HTML: {'sim' if cached else 'não'}",
+        f"OCR automático: {auto_note}; novas imagens: {auto_count}"
     ]
     ranked = [item + (None, "HTML") if len(item) == 4 else item for item in ranked]
     for score, title, url, excerpt, image_url, origin in ranked[:limite]:
@@ -325,7 +420,7 @@ async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
             matches.append((len(found), page["title"], page["url"], contexts))
     matches.sort(key=lambda item: item[0], reverse=True)
     # Busca o mesmo identificador no texto reconhecido por OCR.
-    for item in _ocr_cache.values():
+    for item in load_ocr_cache():
         found = list(pattern.finditer(item["text"]))
         if found:
             contexts = [
@@ -334,16 +429,24 @@ async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
             ]
             matches.append((len(found), item["label"], item["page_url"], contexts,
                             item["image_url"], "OCR"))
+    auto_count=0
+    auto_note="não necessário"
     if not matches:
-        return (
-            f'O identificador "{codigo}" não apareceu nas {len(pages)} páginas indexadas '
-            "nem nas imagens já indexadas por OCR. "
-            "Isso não comprova que esteja ausente de todo o manual: páginas fora do limite, "
-            "conteúdo em imagens ou trechos não extraíveis podem não ter sido pesquisados."
-        )
+        try:
+            auto_count,auto_note=await auto_ocr_relevant_pages(pages)
+            for item in load_ocr_cache():
+                found=list(pattern.finditer(item["text"]))
+                if found:
+                    contexts=[item["text"][max(0,m.start()-450):min(len(item["text"]),m.end()+900)] for m in found[:5]]
+                    matches.append((len(found),item["label"],item["page_url"],contexts,item["image_url"],"OCR"))
+        except Exception as exc: auto_note=f"falha: {type(exc).__name__}"
+    if not matches:
+        return (f'O identificador "{codigo}" não apareceu nas {len(pages)} páginas nem nas imagens verificadas. '
+                f"OCR automático: {auto_note}. A ausência não comprova que esteja ausente de todo o manual.")
     out = [
         f'Busca exata: {codigo}',
-        f"Páginas analisadas: {len(pages)}; cache: {'sim' if cached else 'não'}"
+        f"Páginas analisadas: {len(pages)}; cache HTML: {'sim' if cached else 'não'}",
+        f"OCR automático: {auto_note}; novas imagens: {auto_count}"
     ]
     matches = [item + (None, "HTML") if len(item) == 4 else item for item in matches]
     for count, title, url, contexts, image_url, origin in matches[:max(1, min(int(limite), 30))]:
