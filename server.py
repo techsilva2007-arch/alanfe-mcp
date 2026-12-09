@@ -367,7 +367,7 @@ async def pesquisar_manual(consulta: str, limite: int = 8) -> str:
     ranked.sort(key=lambda x: x[0], reverse=True)
     auto_count=0
     auto_note="não necessário"
-    if not ranked:
+    if not any(len(item) > 4 for item in ranked):
         try:
             auto_count,auto_note=await auto_ocr_relevant_pages(pages)
             for item in load_ocr_cache():
@@ -431,7 +431,7 @@ async def pesquisar_codigo_manual(codigo: str, limite: int = 20) -> str:
                             item["image_url"], "OCR"))
     auto_count=0
     auto_note="não necessário"
-    if not matches:
+    if not any(len(item) > 4 for item in matches):
         try:
             auto_count,auto_note=await auto_ocr_relevant_pages(pages)
             for item in load_ocr_cache():
